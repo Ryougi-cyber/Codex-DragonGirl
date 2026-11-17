@@ -124,3 +124,32 @@ test('副屏断开时收起角色，恢复副屏或宿主真正移屏后继续�
   assert.equal(pet.display.id, primary.id);
   assert.equal(character.isVisible(), true);
 });
+
+// 跟随菜单关闭时应用最后一帧，独立桌面继续使用屏幕锚点。
+test('右键菜单关闭后跟随最新宿主位置，独立桌面忽略跟随帧', async (t) => {
+  const { pet, host, offset } = await fixture(t);
+  const character = pet.windows.get('character');
+  character.getContentBounds = character.getBounds;
+  let close;
+  pet.buildMenu = () => ({
+    popup({ callback }) { close = callback; },
+  });
+  const originalX = pet.character.x;
+  pet.showMenu({ x: originalX, y: pet.character.y });
+  pet.followFrame({ ...host, x: host.x + 40 }, offset);
+  pet.followFrame({ ...host, x: host.x + 80 }, offset);
+  assert.equal(pet.character.x, originalX);
+  close();
+  assert.equal(pet.character.x, originalX + 80);
+
+  pet.setFollowMode(false);
+  pet.followTarget = null;
+  pet.restore();
+  const desktopPosition = { ...pet.character };
+  pet.showMenu({ x: desktopPosition.x, y: desktopPosition.y });
+  pet.followFrame(host, offset);
+  close();
+  powerMonitor.emit('resume');
+  assert.equal(pet.followTarget, null);
+  assert.deepEqual(pet.character, desktopPosition);
+});

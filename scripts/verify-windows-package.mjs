@@ -4,6 +4,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { extract } from '@electron-internal/extract-zip';
 import { verifyReleasePayload } from './release-payload.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -13,14 +14,11 @@ const temp = await fs.mkdtemp(path.join(os.tmpdir(), '龙娘 安装验证-'));
 
 try {
   const file = manifest.files[0];
-  const bytes = await fs.readFile(path.join(output, file.name));
+  const archive = path.join(output, file.name);
+  const bytes = await fs.readFile(archive);
   if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error('ZIP 摘要校验失败');
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    '$ErrorActionPreference = "Stop"; Expand-Archive -LiteralPath $env:DRAGONGIRL_PACKAGE_ZIP -DestinationPath $env:DRAGONGIRL_VERIFY_DIR'], {
-    env: { ...process.env, DRAGONGIRL_PACKAGE_ZIP: path.join(output, file.name), DRAGONGIRL_VERIFY_DIR: temp },
-    encoding: 'utf8', windowsHide: true,
-  });
-  if (result.status !== 0) throw new Error(result.stderr || 'ZIP 解压失败');
+  // 复用 Electron 下载时的 ZIP 解压库，保留中文路径，不经过系统命令的代码页转换。
+  await extract(archive, { dir: temp });
   const executable = path.join(temp, manifest.executable);
   const code = path.join(path.dirname(executable), 'resources/app');
   await verifyReleasePayload(root, code, manifest.version, '.exe');

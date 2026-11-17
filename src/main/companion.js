@@ -31,6 +31,7 @@ import { eyeTrackingEnabled } from '../shared/gaze.js';
 import { shouldFaceLeft } from '../shared/facing.js';
 import { followWindowStack, followWindowFloating } from '../shared/follow-window.js';
 import { CHARACTERS, characterByAsset } from '../shared/characters.js';
+import { DRAGON_FACE_EXPRESSIONS, isDragonFace } from '../shared/expression.js';
 import { PRAYER_PALM } from '../shared/prayer-wave.js';
 import { PrayerWave } from './prayer-wave.js';
 
@@ -308,7 +309,7 @@ export class Companion {
 
   // 拖动中锁定原朝向，松手后按所属屏幕或宿主窗口更新，取消拖动会沿原位置恢复。
   updateFacing() {
-    if (this.gesture.active) return false;
+    if (this.gesture.active || (this.contextMenu && this.followMode)) return false;
     const next = shouldFaceLeft(this.character, this.followTarget || this.display?.workArea, this.facingLeft);
     const changed = next !== this.facingLeft;
     this.facingLeft = next;
@@ -388,6 +389,9 @@ export class Companion {
       this.delegate?.onDrag?.(this);
     } else {
       this.toggleBubble();
+      // 只有手势状态机判定为轻戳才通知双耳，独立于点击后的气泡和表情。
+      if (characterByAsset(this.appearance.asset)?.id === 'dragon')
+        this.windows.get('character').webContents.send('dg:poke');
       this.showExpression('happy');
     }
     this.windows.get('character').webContents.send('dg:dragging', false);
@@ -689,13 +693,13 @@ export class Companion {
     if (this.stopping || this.contextMenu || !this.validPoint(point)
       || !window || window.isDestroyed() || !window.isVisible()) return;
     const menu = characterOnly ? Menu.buildFromTemplate(this.characterMenuItems()) : this.buildMenu();
-    // 菜单不改变人物窗口，关闭后只恢复输入与轮询，避免为恢复布局而触发额外重绘。
+    // 菜单期间保留最新宿主坐标，关闭时补上移动，不需要等待下一份快照。
     const closed = () => {
       if (this.contextMenu !== menu) return;
       this.contextMenu = null;
       this.menuCharacter = null;
+      if (this.followMode && this.followTarget && !this.suppressedByFollow) this.applyFollowPlacement();
       this.pollCursor(true);
-      this.syncWindowStacking();
     };
     this.menuCharacter = { ...this.character };
     this.contextMenu = menu;
@@ -751,12 +755,12 @@ export class Companion {
       },
       // 手动预览走统一表情事件并自动恢复；托盘操作先叫出角色，自定义图片和关闭动态表情时禁用。
       {
-        label: '表情',
+        label: '动作',
         enabled: !!characterId
           && this.appearance.settings?.expressionsEnabled !== false,
         submenu: (characterId === 'maro'
           ? [['完成', 'happy'], ['失败', 'sad'], ['捋头发', 'hair']]
-          : [['开心', 'happy'], ['伤心', 'sad'], ['祈祷', 'prayer']]).map(([label, name]) => ({
+          : [['发光', 'happy'], ['哭泣', 'sad'], ['祈祷', 'prayer'], ...DRAGON_FACE_EXPRESSIONS]).map(([label, name]) => ({
           label,
           enabled: name !== 'hair' || this.appearance.settings?.motion !== false,
           click: () => {
@@ -949,10 +953,10 @@ export class Companion {
     const regions = [this.character, ...(this.bubbleVisible ? [this.windows.get('bubble').getBounds()] : [])];
     const floating = process.platform === 'darwin' && followWindowFloating(this.followNormalWindows, this.followTarget, owned, regions);
     let levelChanged = false;
-    // 前台宿主上方使用稳定浮动层；后台宿主恢复普通层级。隐藏的气泡也预先同步，显示时不会窜到其他应用前面。
+    // 前台只比普通窗口高一级，重新显示角色与气泡时也会留在浮动菜单后面。
     if (process.platform === 'darwin') for (const window of this.windows.values()) {
       if (!window.isDestroyed() && window.isAlwaysOnTop() !== floating) {
-        window.setAlwaysOnTop(floating, 'floating');
+        window.setAlwaysOnTop(floating, 'normal', 1);
         levelChanged = true;
       }
     }
@@ -980,11 +984,11 @@ export class Companion {
 
   // 保留当前宿主和相对锚点，显示器事件到达时无需等待下一份原生快照。
   followFrame(frame, offset = { x: 1, y: 1 }, { order = null, topmost = [], normalWindows = null } = {}) {
+    // 独立桌面的菜单忽略宿主坐标，避免菜单关闭后的屏幕重排使用跟随位置。
+    if (this.contextMenu && frame && !this.followMode) return;
     this.followOrder = order;
     this.followTopmost = topmost;
     this.followNormalWindows = normalWindows;
-    // 菜单展开时固定窗口位置，让二级菜单持续接收悬停；宿主隐藏时仍正常收起。
-    if (this.contextMenu && frame) return;
     this.followTarget = frame;
     this.followOffset = offset;
     this.applyFollowPlacement();
@@ -1021,6 +1025,7 @@ export class Companion {
       this.hideForFollow();
       return;
     }
+    // 菜单展开时保留角色位置，宿主失效仍可在上面两条路径中关闭菜单并收起角色。
     if (this.contextMenu) return;
     const offset = this.followOffset;
     const size = characterSize(this.state.scale, display.workArea, this.imageRatio);
@@ -1053,15 +1058,17 @@ export class Companion {
   // 表情与声音独立；只接受已知表情，隐藏或拖动期间不积压表情消息。
   showExpression(name, { preview = false } = {}) {
     const window = this.windows.get('character');
+    const characterId = characterByAsset(this.appearance.asset)?.id;
+    // 新的五官贴图只适用于龙娘原画，仍由右键和托盘使用同一预览通道。
     const supported = ['happy', 'sad'].includes(name)
-      || (name === 'hair' && characterByAsset(this.appearance.asset)?.id === 'maro')
-      || (name === 'prayer' && characterByAsset(this.appearance.asset)?.id === 'dragon');
+      || (name === 'hair' && characterId === 'maro')
+      || (characterId === 'dragon' && (name === 'prayer' || isDragonFace(name)));
     if (!supported || this.stopping || this.gesture.active || this.appearance.settings?.expressionsEnabled === false
       || !this.ready.has('character') || !window || window.isDestroyed() || !window.isVisible()) return;
     // 先同步当前可见性，再发出表情；正常桌面点击不能因渲染层残留的隐藏状态而被丢弃。
     this.sendCharacterLayout();
-    // 手动捋发与后台待机动作分开标记；工作中也能响应用户主动点开的预览。
-    window.webContents.send('dg:expression', name === 'hair'
+    // 动作菜单的请求统一带预览来源，供渲染器选择手动播放姿态。
+    window.webContents.send('dg:expression', preview || name === 'hair'
       ? { name, source: preview ? 'preview' : 'idle' } : name);
   }
 
