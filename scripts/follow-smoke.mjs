@@ -59,10 +59,26 @@ async function fixture(name) {
   return { directory, child, id: String(ready.window) };
 }
 
+// 先写完临时文件再发布命令；Windows 文件短暂占用时等待下一次尝试。
+async function writeCommand(directory, value) {
+  const file = path.join(directory, 'command');
+  const temporary = file + '.tmp';
+  await fs.writeFile(temporary, value);
+  await until(async () => {
+    try {
+      await fs.rename(temporary, file);
+      return true;
+    } catch (error) {
+      if (['EBUSY', 'EPERM'].includes(error.code)) return false;
+      throw error;
+    }
+  }, '测试窗口指令文件持续被占用');
+}
+
 // 递增序号使同一个置前命令也能重复执行，不影响旧测试使用的单行指令。
 async function send(target, command) {
   const value = `${command}\n${++serial}`;
-  await fs.writeFile(path.join(target.directory, 'command'), value);
+  await writeCommand(target.directory, value);
   await until(async () => (await fs.readFile(path.join(target.directory, 'command-complete'), 'utf8').catch(() => '')) === value, `测试窗口未处理 ${command}`);
 }
 
@@ -247,38 +263,54 @@ try {
     const calls = await application.evaluate(() => globalThis.__followClickCalls);
     assert.deepEqual(calls, {}, '前台点击仍在触发补偿置前或重新显隐');
     await fs.writeFile(path.join(root, '.artifacts/follow-click-report.json'), JSON.stringify({ clicks, calls }, null, 2));
-
-    // 连续移动期间统计角色真实窗口收到的不同位置，避免只验收松手时的最终坐标。
-    await application.evaluate(() => {
-      const window = globalThis.__dragonGirlApp.companion.windows.get('character');
-      const setBounds = window.setBounds.bind(window);
-      globalThis.__followMovePositions = new Set();
-      window.setBounds = (bounds, animate) => {
-        globalThis.__followMovePositions.add(bounds.x);
-        setBounds(bounds, animate);
-      };
-    });
-    await send(host, 'glide');
-    await until(async () => (await fs.stat(path.join(host.directory, 'glide-complete')).catch(() => null))?.isFile(), '连续移动未完成');
-    await until(async () => JSON.stringify((await companionState()).character) === JSON.stringify(original), '往返移动后角色未对齐');
-    const positions = await application.evaluate(() => globalThis.__followMovePositions.size);
-
-    // 宿主菜单展开后重新显示角色及气泡，排序必须仍留在菜单之后。
-    await send(host, 'open-floating-menu');
-    const menu = await fs.readFile(path.join(host.directory, 'floating-menu'), 'utf8');
-    await application.evaluate(() => {
-      const { companion } = globalThis.__dragonGirlApp;
-      companion.hide();
-      companion.show();
-      companion.showBubble('菜单层级验收', 'speech');
-    });
-    await expectStack(host, cover, false);
-    const menuOrder = systemState(host.child.pid).order.filter((id) => [menu, ...Object.values(ids)].includes(id));
-    await send(host, 'close-floating-menu');
-    console.log(`macOS 连续跟随更新 ${positions} 个位置，菜单与桌宠顺序 ${JSON.stringify(menuOrder)}`);
-    assert.deepEqual(menuOrder, [menu, ids.bubble, ids.character], '角色或气泡盖住宿主的浮动菜单');
-    assert.ok(positions >= 14, `连续移动只更新了 ${positions} 个位置，角色跟随滞后`);
   }
+
+  // Windows 的运行器屏幕可能比宿主窄，验收移动速度时把角色放在可见的左边。
+  const originalOffsets = !isMac && await application.evaluate(() => {
+    const { monitor, dashboard, companion } = globalThis.__dragonGirlApp;
+    const offsets = monitor.settings.followOffsets;
+    monitor.settings.followOffsets = { ...offsets, [companion.home]: { x: 0, y: 0.5 } };
+    dashboard.follow();
+    return offsets;
+  });
+  const glideOrigin = (await companionState()).character;
+  // 两端都统计连续移动期间角色窗口收到的不同坐标，避免只验收最终位置。
+  await application.evaluate(() => {
+    const window = globalThis.__dragonGirlApp.companion.windows.get('character');
+    const setBounds = window.setBounds.bind(window);
+    globalThis.__followMovePositions = new Set();
+    window.setBounds = (bounds, animate) => {
+      globalThis.__followMovePositions.add(bounds.x);
+      setBounds(bounds, animate);
+    };
+  });
+  await send(host, 'glide');
+  await until(async () => (await fs.stat(path.join(host.directory, 'glide-complete')).catch(() => null))?.isFile(), '连续移动未完成');
+  await until(async () => JSON.stringify((await companionState()).character) === JSON.stringify(glideOrigin), '往返移动后角色未对齐');
+  const positions = await application.evaluate(() => globalThis.__followMovePositions.size);
+  assert.ok(positions >= 14, `连续移动只更新了 ${positions} 个位置，角色跟随滞后`);
+  if (originalOffsets) await application.evaluate((_, offsets) => {
+    const { monitor, dashboard } = globalThis.__dragonGirlApp;
+    monitor.settings.followOffsets = offsets;
+    dashboard.follow();
+  }, originalOffsets);
+
+  // 宿主菜单展开后重新显示角色和气泡，快照仍应跟随主窗口，原生层级要留在菜单后方。
+  await send(host, 'open-floating-menu');
+  const menu = await fs.readFile(path.join(host.directory, 'floating-menu'), 'utf8');
+  await application.evaluate(() => {
+    const { companion } = globalThis.__dragonGirlApp;
+    companion.hide();
+    companion.show();
+    companion.showBubble('菜单层级验收', 'speech');
+  });
+  await expectStack(host, cover, false);
+  const snapshot = systemState(host.child.pid);
+  const menuOrder = snapshot.order.filter((id) => [menu, ...Object.values(ids)].includes(id));
+  await send(host, 'close-floating-menu');
+  console.log(`${isMac ? 'macOS' : 'Windows'} 连续跟随更新 ${positions} 个位置，菜单与桌宠顺序 ${JSON.stringify(menuOrder)}`);
+  assert.equal(String(snapshot.host?.windows[0]?.id), host.id, '菜单被误当成主窗口');
+  assert.deepEqual(menuOrder, [menu, ids.bubble, ids.character], '角色或气泡盖住宿主的浮动菜单');
   const foreground = systemState(host.child.pid).host.frontmost;
   // 宿主没有移动或最小化，前台应用也不变，只置前另一个应用的窗口。
   await raise(cover, host);
@@ -441,7 +473,7 @@ try {
     return !c.prayerWave && !c.bubbleVisible && !c.windows.get('character').isVisible();
   }), '宿主最小化后仍留下震荡波');
   const report = { passed: true, platform: process.platform, checks: ['真实跨应用层级', '仅层级变化触发快照', '完全遮挡', '部分遮挡仍显示', '后台气泡层级', '恢复原位且不抢焦点', '最小化与恢复', '保留主动隐藏', '独立桌面仍置顶', '切回跟随恢复层级', ...(isMac ? ['连续置前 12 次、全程 8ms 采样无闪烁'] : ['真实标题栏往返拖动 4 次、拖动及松手后连续采样无遮挡', '拖动全程不抢焦点', '系统置顶窗口仍正常遮挡角色'])] };
-  if (isMac) report.checks.push('连续移动及时跟随', '重新显示的角色和气泡留在宿主浮动菜单之后');
+  report.checks.push('连续移动及时跟随', '菜单展开时跟随主窗口且角色和气泡留在菜单之后');
   report.checks.push('震荡波放出时收起气泡、渐变波纹扫过宿主远角、鼠标穿透、结束和最小化清理');
   await fs.mkdir(path.join(root, '.artifacts'), { recursive: true });
   await fs.writeFile(path.join(root, '.artifacts/follow-report.json'), JSON.stringify(report, null, 2));
@@ -453,7 +485,7 @@ try {
       if (child.exitCode === null && child.signalCode === null) {
         // 先正常关闭测试窗口，让正在拖动的线程释放鼠标；进程失去响应时才强制清理。
         const exited = new Promise((resolve) => child.exitCode !== null || child.signalCode !== null ? resolve() : child.once('exit', resolve));
-        await fs.writeFile(path.join(directory, 'command'), `quit\n${++serial}`).catch(() => {});
+        await writeCommand(directory, `quit\n${++serial}`).catch(() => {});
         let timer;
         await Promise.race([exited, new Promise((resolve) => { timer = setTimeout(resolve, 2500); })]);
         clearTimeout(timer);

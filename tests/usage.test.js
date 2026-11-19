@@ -344,6 +344,28 @@ test('费用包含长上下文和实际速度，未知模型保持未定价', ()
   assert.ok(Math.abs(estimateCost(long) - 1.215) < 1e-12);
 });
 
+// 6.2 参考费用按历史发生时间计价，分别覆盖缓存、长上下文和极速优惠切换。
+test('6.2 Astra 和 Sol 使用官方标准价格与对应的速度倍率', () => {
+  const usage = {
+    time: Date.parse('2026-11-18T12:00:00+08:00'),
+    tier: 'default',
+    input_tokens: 100000,
+    cached_input_tokens: 20000,
+    cache_write_input_tokens: 10000,
+    output_tokens: 10000,
+  };
+  for (const [model, standard, long] of [['gpt-6.2-astra', 1.068, 5.136], ['gpt-6.2-sol', 0.267, 1.284]]) {
+    const row = { ...usage, model };
+    assert.equal(estimateCost(row), standard);
+    assert.equal(estimateCost({ ...row, input_tokens: 300000 }), long);
+    assert.equal(estimateCost({ ...row, tier: 'fast' }), standard * 2);
+    assert.equal(estimateCost({ ...row, tier: 'flex' }), standard / 2);
+    assert.equal(estimateCost({ ...row, time: Date.parse('2026-11-16T23:59:59-08:00') }), null);
+    assert.equal(estimateCost({ ...row, tier: 'ultrafast', time: Date.parse('2027-02-28T23:59:59-08:00') }), standard * 3);
+    assert.equal(estimateCost({ ...row, tier: 'ultrafast', time: Date.parse('2027-03-01T00:00:00-08:00') }), standard * 6);
+  }
+});
+
 // 亚洲时区与夏令时切换日使用自然日跨度，避免漏记凌晨请求。
 test('日期筛选与跨午夜免打扰', () => {
   assert.equal(dayKey(Date.parse('2026-10-27T16:00:00Z')), '2026-10-28');
@@ -405,6 +427,46 @@ test('网络错误与限流错误分别分类', async () => {
     /连接/,
   );
   assert.match(rpcError({ message: 'HTTP 429 too many requests' }), /限流/);
+  assert.match(rpcError({ code: 429, message: 'authentication endpoint refused the request' }), /限流/);
+});
+
+// 旧服务拒绝带参数的额度查询，现代服务返回的限流也要经过初始化和 UI 两层诊断。
+test('账户 RPC 兼容空参数的旧服务并保留初始化限流分类', async (t) => {
+  const { rpcError } = await import('../src/core/rpc.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dg-rpc-compat-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'fixture.cjs');
+  await fs.writeFile(script, `
+const readline = require('node:readline');
+const fs = require('node:fs');
+const scenario = process.argv[2];
+// 模拟真实子进程的初始化错误和两个版本的参数要求。
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { method, id, params } = JSON.parse(line);
+  if (!id) return;
+  if (method === 'initialize' && scenario === 'limited') {
+    console.log(JSON.stringify({ id, error: { code: -32603, message: 'HTTP 429 fixture-private-detail' } }));
+    return;
+  }
+  if (method === 'account/rateLimits/read') {
+    fs.appendFileSync(__filename + '.calls', JSON.stringify({ id, params }) + '\\n');
+    if (params !== null) console.log(JSON.stringify({ id, error: { code: -32602, message: 'Invalid params' } }));
+    else console.log(JSON.stringify({ id, result: { rateLimits: { primary: { usedPercent: 25 } } } }));
+    return;
+  }
+  console.log(JSON.stringify({ id, result: {} }));
+});`);
+  const legacy = await readAccount(dir, { executable: process.execPath, prefixArgs: [script, 'legacy'] });
+  assert.equal(legacy.quota.rateLimits.primary.usedPercent, 25);
+  assert.deepEqual((await fs.readFile(script + '.calls', 'utf8')).trim().split('\n').map(JSON.parse), [
+    { id: 3, params: { excludeResetCreditDetails: true } }, { id: 4, params: null },
+  ]);
+  await assert.rejects(readAccount(dir, { executable: process.execPath, prefixArgs: [script, 'limited'] }), (error) => {
+    assert.match(error.message, /限流/);
+    assert.match(rpcError(error), /限流/);
+    assert.doesNotMatch(error.message, /fixture-private-detail/);
+    return true;
+  });
 });
 
 // 压缩归档可独立读取，明文与压缩副本同时存在时只扫描明文。

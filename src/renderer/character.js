@@ -6,18 +6,22 @@ import { DragonMotion } from './dragon-motion.js';
 import { DragonFaces } from './dragon-expressions.js';
 import { FlipMotion } from '../shared/facing.js';
 import { CharacterSprites } from './character-sprites.js';
-import { characterByAsset, isCharacterMenuPoint } from '../shared/characters.js';
-import { DEFAULT_CHARACTER_ASSET, EYE_ARTWORK } from '../shared/gaze.js';
+import { characterByAsset, isCharacterMenuPoint, isDragonAsset } from '../shared/characters.js';
+import { EYE_ARTWORK } from '../shared/gaze.js';
 import { isDragonFace } from '../shared/expression.js';
+import { dragonEyeTone } from '../shared/dragon-gear.js';
+import { loadDragonPortrait, tintedDragonPortrait } from './dragon-portrait.js';
 
 // 将短过渡计入原来的祈祷时长，中间停留在定稿姿势。
 const PRAYER_DURATION = 2400;
 const PRAYER_ENTER = 360;
 const PRAYER_EXIT = 320;
+// 半闭眼与闭眼共用眼区，合掌期间保留当前发型。
+const PRAYER_EYE_AREA = [319, 602, 718, 273];
 const bridge = window.dragonGirl;
 const stage = document.getElementById('stage');
 const character = document.getElementById('character');
-const portrait = document.getElementById('portrait');
+const portraitSlot = document.getElementById('portrait-slot');
 const prayerPortrait = document.getElementById('prayer-portrait');
 const prayerHalf = document.getElementById('prayer-half');
 const prayerHands = document.getElementById('prayer-hands');
@@ -30,10 +34,13 @@ const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const sound = new SoundEngine();
 window.__soundEngine = sound;
 let layout;
-let assetLoading = '';
+let assetLoading;
 // 用序号识别仍在解码的预览，后续表情或手势可以作废它。
 let expressionRequest = 0;
 let decodedPortrait;
+let portraitArtwork;
+let paintedAsset;
+let paintedKey;
 let mask;
 let baseMask;
 let menuPress = null;
@@ -47,20 +54,23 @@ let lastCursor = null;
 let lastInteractive = null;
 let prayerReady = false;
 let prayerMotionReady = false;
+let prayerEyes;
+let prayerTone;
 let prayerProgress = null;
 let prayerFrame = 0;
 let prayerTimer = 0;
 // 每次换表情或动作帧都同步命中，切回普通图片时恢复原始透明图。
-const sprites = new CharacterSprites(character, portrait, (next) => {
+const sprites = new CharacterSprites(character, portraitSlot, (next) => {
   mask = next || baseMask;
   updateInteractive();
 });
 
 // 从原图读取一次透明度，不按白色抠图，因此白发、衣服和眼睛高光都能正常响应。
 function buildAlphaMask(image) {
+  // 在独立画布取样，避免读取显示画布切换其渲染路径，影响半透明描边。
   const canvas = document.createElement('canvas');
-  canvas.width = image.naturalWidth;
-  canvas.height = image.naturalHeight;
+  canvas.width = image.naturalWidth ?? image.width;
+  canvas.height = image.naturalHeight ?? image.height;
   const context = canvas.getContext('2d', { willReadFrequently: true });
   context.drawImage(image, 0, 0);
   const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
@@ -96,22 +106,32 @@ function routeCursor(point) {
   updateInteractive();
 }
 
-// 提前解码定稿、半闭眼和手部图层，尺寸一致才可在原画坐标中合成。
+// 提前解码闭眼、半闭眼和手部图层，尺寸一致才可在原画坐标中合成。
 async function preparePrayer() {
-  const images = [prayerPortrait, prayerHalf, prayerHands.firstElementChild];
+  const sources = ['codex-dragon-girl-prayer.png', 'codex-dragon-girl-prayer-half.png'];
+  prayerEyes = sources.map((file) => {
+    const image = new Image();
+    image.src = new URL('../../assets/characters/' + file, import.meta.url).href;
+    return image;
+  });
+  const images = [...prayerEyes, prayerHands.firstElementChild];
   const results = await Promise.allSettled(images.map((image) => image.decode()));
   const [portraitReady, halfReady, handsReady] = images.map((image, index) =>
     results[index].status === 'fulfilled'
       && image.naturalWidth === EYE_ARTWORK.width && image.naturalHeight === EYE_ARTWORK.height);
-  prayerReady = portraitReady;
+  prayerReady = portraitReady && handsReady;
   prayerMotionReady = halfReady && handsReady;
+  if (prayerMotionReady) {
+    prayerHalf.width = EYE_ARTWORK.width;
+    prayerHalf.height = EYE_ARTWORK.height;
+  }
   if (!prayerReady) console.warn('无法加载祈祷表情素材');
   else if (!prayerMotionReady) console.warn('无法加载祈祷动作素材');
 }
 
-// 只在已解码的默认角色可见时播放，按压、换图或关闭动态表情都会结束预览。
+// 只在已解码的内置龙娘可见时播放，按压、换图或关闭动态表情都会结束预览。
 function canPray() {
-  return prayerReady && layout?.asset === DEFAULT_CHARACTER_ASSET && decodedPortrait?.src === layout.asset
+  return prayerReady && isDragonAsset(layout?.asset) && paintedAsset === layout.asset
     && layout.visible !== false && !document.hidden && activePointer === null
     && layout.appearance?.settings?.expressionsEnabled !== false;
 }
@@ -136,23 +156,18 @@ function stopPrayer() {
   prayerPortrait.hidden = true;
   prayerHalf.hidden = true;
   prayerHands.hidden = true;
-  character.removeAttribute('data-prayer-moving');
   delete character.dataset.expression;
 }
 
-// 眼睛经过半闭帧，合掌从原画下缘抬起；到位时使用完整定稿。
+// 眼睛经过半闭帧，手部按同一姿势抬起和放下。
 function paintPrayer(progress) {
   prayerProgress = progress;
-  const moving = progress < 1;
   const closed = progress >= 0.42;
   // 光随抬手出现，放手时一起淡出，合掌期间由样式驱动光束。
   character.style.setProperty('--prayer-energy-opacity', String(progress));
-  character.toggleAttribute('data-prayer-moving', moving);
-  prayerHalf.hidden = !moving || progress < 0.12 || closed;
-  prayerHands.hidden = !moving;
-  if (!moving) return;
+  prayerHalf.toggleAttribute('hidden', !prayerMotionReady || progress < 0.12 || closed);
+  prayerPortrait.toggleAttribute('hidden', !closed);
   const lift = Math.max(0, (progress - 0.12) / 0.88);
-  prayerPortrait.style.setProperty('--prayer-eyes-opacity', closed ? '1' : '0');
   prayerHands.style.setProperty('--prayer-hands-offset', `${19 * (1 - lift)}%`);
 }
 
@@ -195,21 +210,21 @@ function transitionPrayer(target) {
 function showPrayer() {
   if (!canPray()) return;
   if (prayerProgress === null) {
-    // 合掌动作使用整套祈祷素材，进入时交回原画和底部锚点。
+    // 合掌时冻结待机局部动作，由独立的手部和眼睑接管。
     prayerProgress = 0;
     dragonMotion.reset();
     eyes.reset();
-    prayerPortrait.hidden = false;
+    prayerHands.hidden = false;
     character.dataset.expression = 'prayer';
   }
   transitionPrayer(1);
 }
 
-// 只在默认龙娘的待机姿态播放局部动作，拖动、祈祷和减少动态效果时收起。
+// 内置龙娘待机时播放局部动作，拖动、祈祷和减少动态效果时收起。
 function configureDragonMotion(nativeResolution = !dragonFaces.canvas.hidden) {
   const dragging = activePointer !== null && stage.dataset.gesture === 'dragging';
-  dragonMotion.configure(decodedPortrait, layout, reducedMotion.matches || prayerProgress !== null || dragging,
-    activePointer !== null, nativeResolution);
+  const blocked = paintedAsset !== layout.asset || reducedMotion.matches || prayerProgress !== null || dragging;
+  dragonMotion.configure(portraitArtwork, layout, blocked, activePointer !== null, nativeResolution);
 }
 
 // 眼神和收耳在同一帧合成，结束或切换表情时交回待机姿态。
@@ -223,7 +238,7 @@ function paintDragonFace(name, amount, elapsed, frame) {
   }
   if (dragonFaces.canvas.hidden) configureDragonMotion(true);
   dragonMotion.setHeartTuck(frame.tuck ?? 0);
-  dragonFaces.paint(decodedPortrait, dragonMotion, name, amount, elapsed, layout.rect, !reducedMotion.matches);
+  dragonFaces.paint(portraitArtwork, dragonMotion, name, amount, elapsed, layout.rect, !reducedMotion.matches);
 }
 
 // 目标依据固定锚点和按压姿态计算，身体跟随的微小位移不反过来改变目标方向。
@@ -241,29 +256,85 @@ function configureEyes() {
   configureDragonMotion();
   const pressed = activePointer !== null;
   const gazePose = { ...pose, scaleX: pose.scaleX * flip.value };
-  eyes.configure(decodedPortrait, layout, gazePose, reducedMotion.matches, pressed);
+  // 解码完成以前保留上一张立绘，等新画面提交后再让眼区动作接管。
+  if (paintedAsset === layout.asset) eyes.configure(portraitArtwork, layout, gazePose, reducedMotion.matches, pressed);
+  else eyes.reset();
   sprites.configure(layout, reducedMotion.matches, pressed, gazePose);
 }
 
-// 先完整解码再替换画面与命中图，快速切换图片时丢弃过期结果，避免错套默认眼区。
-async function loadPortrait(asset) {
-  assetLoading = asset;
+// 发型随立绘地址一起参与缓存，瞳色单独参与绘制。
+function portraitKey(model) {
+  const tone = isDragonAsset(model.asset) ? dragonEyeTone(model.appearance?.settings) : null;
+  return `${model.asset}|${tone ?? ''}`;
+}
+
+// 内置龙娘复用合成画布。普通图片解码后直接显示，两种来源都只加载一次。
+async function preparePortrait(asset) {
+  if (isDragonAsset(asset)) return loadDragonPortrait(asset);
+  const image = new Image();
+  image.src = asset;
+  await image.decode();
+  return image;
+}
+
+// 同时提交画面与透明命中，只调瞳色时复用透明度。
+function displayPortrait(raw, model, key) {
+  const { asset } = model;
+  const dragon = isDragonAsset(asset);
+  const tone = dragon ? dragonEyeTone(model.appearance?.settings) : null;
+  const geometryChanged = !baseMask || raw !== decodedPortrait;
+  const nextMask = geometryChanged ? buildAlphaMask(raw) : baseMask;
+  const image = tintedDragonPortrait(raw, tone);
+  image.id = 'portrait';
+  image.dataset.asset = asset;
+  if (dragon) {
+    image.dataset.tone = tone ?? 'original';
+    image.setAttribute('aria-hidden', 'true');
+  } else {
+    const definition = characterByAsset(asset);
+    image.alt = definition ? `${definition.name}桌面角色` : '自定义桌面角色';
+    image.draggable = false;
+  }
+  portraitSlot.replaceChildren(image);
+  decodedPortrait = raw;
+  portraitArtwork = image;
+  paintedAsset = asset;
+  if (dragon && prayerReady) preparePrayerFrames(tone);
+  paintedKey = key;
+  if (geometryChanged) mask = baseMask = nextMask;
+  if (prayerProgress !== null) paintPrayer(prayerProgress);
+}
+
+// 两帧都只覆盖眼区，半闭帧随当前瞳色重绘。
+function preparePrayerFrames(tone) {
+  if (prayerPortrait.width !== EYE_ARTWORK.width) {
+    prayerPortrait.width = EYE_ARTWORK.width;
+    prayerPortrait.height = EYE_ARTWORK.height;
+    prayerPortrait.getContext('2d').drawImage(prayerEyes[0], ...PRAYER_EYE_AREA, ...PRAYER_EYE_AREA);
+  }
+  if (prayerMotionReady && prayerTone !== tone) {
+    const artwork = tintedDragonPortrait(prayerEyes[1], tone);
+    const context = prayerHalf.getContext('2d');
+    context.clearRect(...PRAYER_EYE_AREA);
+    context.drawImage(artwork, ...PRAYER_EYE_AREA, ...PRAYER_EYE_AREA);
+    prayerTone = tone;
+  }
+}
+
+// 只提交最后一次解码请求，在调色和读取命中图以前丢弃过期结果。
+async function loadPortrait(model, key) {
+  const request = assetLoading = { key };
   try {
-    const image = new Image();
-    image.src = asset;
-    await image.decode();
-    if (layout.asset !== asset) return;
-    const nextMask = buildAlphaMask(image);
-    portrait.src = asset;
-    decodedPortrait = image;
-    mask = nextMask;
-    baseMask = nextMask;
+    const raw = await preparePortrait(model.asset);
+    if (assetLoading !== request) return;
+    displayPortrait(raw, model, key);
     configureEyes();
+    paintCharacter();
     routeCursor(lastCursor);
   } catch {
-    if (layout.asset === asset) bridge.assetError();
+    if (assetLoading === request) bridge.assetError();
   } finally {
-    if (assetLoading === asset) assetLoading = '';
+    if (assetLoading === request) assetLoading = null;
   }
 }
 
@@ -285,9 +356,10 @@ function applyLayout(model) {
   if (model.appearance?.settings) sound.configure(model.appearance.settings);
   stage.dataset.status = model.appearance?.status || 'idle';
   const definition = characterByAsset(model.asset);
-  portrait.alt = definition ? `${definition.name}桌面角色` : '自定义桌面角色';
   stage.setAttribute('aria-label', `${definition?.name || '桌面角色'}，可以拖动，轻点说话，右键切换角色`);
-  if (portrait.src !== model.asset && assetLoading !== model.asset) void loadPortrait(model.asset);
+  const artworkKey = portraitKey(model);
+  if (paintedKey === artworkKey) assetLoading = null;
+  else if (assetLoading?.key !== artworkKey) void loadPortrait(model, artworkKey);
   paintPose(pose);
   character.style.left = `${model.rect.x}px`;
   character.style.top = `${model.rect.y}px`;
@@ -300,7 +372,7 @@ function applyLayout(model) {
 // 呼吸让整张原画轻轻起伏，头脸和脖子的比例保持不变；命中与绘制共用这个姿态。
 function paintCharacter() {
   if (!layout) return;
-  dragonFaces.updateMotion(decodedPortrait, dragonMotion, layout.rect);
+  dragonFaces.updateMotion(portraitArtwork, dragonMotion, layout.rect);
   renderedPose = {
     ...pose, ...bodyPose,
     translateY: bodyPose.translateY - layout.rect.height * dragonMotion.breath,
@@ -413,9 +485,9 @@ function finishPointer(event, cancelled, notify = true) {
   routeCursor(lastCursor);
 }
 
-// 新眼神只对可见的默认龙娘开放；首次解码前后都检查当前角色和手势。
+// 局部表情只对可见的内置龙娘开放，解码前后都检查当前角色和手势。
 function canPreviewDragonFace() {
-  return layout.asset === DEFAULT_CHARACTER_ASSET && decodedPortrait.src === layout.asset
+  return isDragonAsset(layout?.asset) && paintedAsset === layout.asset
     && layout.visible !== false && !document.hidden && !layout.praying && activePointer === null
     && layout.appearance?.settings?.expressionsEnabled !== false;
 }
@@ -444,11 +516,8 @@ async function showExpression(message) {
 // 命中图先于窗口 ready 信号建立，启动时也不会短暂拦截透明区域。
 async function start() {
   const model = await bridge.bootstrap();
-  portrait.src = model.asset;
-  await Promise.all([portrait.decode(), eyes.prepareSad(), preparePrayer()]);
-  mask = buildAlphaMask(portrait);
-  baseMask = mask;
-  decodedPortrait = portrait;
+  const [picture] = await Promise.all([preparePortrait(model.asset), eyes.prepareSad(), preparePrayer()]);
+  displayPortrait(picture, model, portraitKey(model));
   applyLayout(model);
   stage.dataset.gesture = 'idle';
   bridge.onSound((event) => {

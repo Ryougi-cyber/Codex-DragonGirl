@@ -31,6 +31,7 @@ async function eyeFeatures() {
     const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
     const eye = artwork.eyes[eyeIndex];
     const iris = { sum: 0, x: 0, y: 0 }, rim = { sum: 0, x: 0, y: 0 }, lash = { sum: 0, x: 0, y: 0 };
+    const lowerRim = new Float64Array(canvas.width);
     const bounds = eyeIndex === 0 ? [380, 620, 610, 840] : [715, 625, 1010, 870];
     // 将像素位置还原到原画坐标，显示密度和角色大小不会改变验收阈值。
     for (let row = 0; row < canvas.height; row += 1) for (let col = 0; col < canvas.width; col += 1) {
@@ -41,7 +42,12 @@ async function eyeFeatures() {
       const r = data[index], g = data[index + 1], b = data[index + 2];
       let feature;
       if (r > 110 && r < 220 && g < 190 && b > r + 15 && b > g + 15) feature = iris;
-      else if (r > 45 && r < 120 && g > 25 && g < 100 && b > r + 5 && b < 155) feature = rim;
+      // 用虹膜下方的眼眶弧线取样，避开低显示密度时上睫毛和刘海交界处的混色。
+      else if (y >= eye.iris.cy + eye.iris.ry * 0.25
+        && r > 45 && r < 120 && g > 25 && g < 100 && b > r + 5 && b < 155) {
+        feature = rim;
+        if (Math.abs(x - eye.iris.cx) <= eye.iris.rx * 0.5) lowerRim[col] = y;
+      }
       else if (r < 45 && g < 45 && b < 100 && y < (eyeIndex === 0 ? 718 : 762)) feature = lash;
       if (feature) {
         feature.sum += 1; feature.x += x; feature.y += y;
@@ -50,6 +56,9 @@ async function eyeFeatures() {
     for (const feature of [iris, rim, lash]) {
       feature.x /= feature.sum; feature.y /= feature.sum;
     }
+    // 纵向跟踪各列眼眶底缘的中位数，取样范围固定时仍能量到轮廓的真实位移。
+    const bottomEdges = lowerRim.filter((y) => y > 0).sort();
+    rim.bottom = bottomEdges[Math.floor(bottomEdges.length / 2)];
     return { hidden: canvas.hidden, iris, rim, lash };
   }), EYE_ARTWORK);
 }
@@ -70,12 +79,19 @@ async function assertNeutralBody() {
 }
 
 // 通过真实主进程的固定光标通道输入，覆盖预加载订阅与渲染器的连接。
-async function look(x, y) {
+async function look(x, y, tracking = true) {
+  const received = await page.evaluate(() => window.__cursorMessages.length);
   await application.evaluate((_, point) => {
     globalThis.__dragonGirlTest.windows.get('character').webContents.send('dg:cursor', point);
   }, { x, y });
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await until(() => page.evaluate(() => performance.now() - window.__lastEyeFrame > 180), '视线动画没有收敛停止');
+  // 先确认本次 IPC 到达，再等双眼、身体和翻转完成，空闲帧间隔不能证明目标已经应用。
+  await until(() => page.evaluate(({ x, y, received, tracking }) => {
+    const tracker = window.__testEyeTracker;
+    return window.__cursorMessages.slice(received).some((point) => point.x === x && point.y === y)
+      && tracker?.point?.x === x && tracker.point.y === y && tracker.frame === 0
+      && Boolean(tracker.enabled && tracker.trackingEnabled) === tracking
+      && tracker.character.dataset.flipping === 'false';
+  }, { x, y, received, tracking }), '视线动画没有按本次光标位置收敛停止');
   return eyeFeatures();
 }
 
@@ -100,14 +116,14 @@ try {
   page = application.windows().find((window) => window.url().endsWith('/character.html'));
   page.on('pageerror', (error) => errors.push(error.message));
   await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await page.evaluate(() => {
-    // 仅验收中记录动画帧时间，生产页面无需暴露任何测试接口。
-    const request = window.requestAnimationFrame.bind(window);
-    window.__lastEyeFrame = performance.now();
-    window.requestAnimationFrame = (callback) => request((time) => {
-      window.__lastEyeFrame = performance.now();
-      callback(time);
-    });
+  await page.evaluate(async () => {
+    // 通过原有视线实例观察收敛状态，保留真实 IPC、像素与窗口绘制。
+    const { EyeTracker } = await import('dragon://app/src/renderer/eyes.js');
+    const follow = EyeTracker.prototype.follow;
+    EyeTracker.prototype.follow = function (point) {
+      if (this.className === 'eye-layer') window.__testEyeTracker = this;
+      return follow.call(this, point);
+    };
     window.__cursorMessages = [];
     window.dragonGirl.onCursor((point) => window.__cursorMessages.push(point));
   });
@@ -124,7 +140,8 @@ try {
       x: Math.round(area.x + (point.x < area.x + area.width / 2 ? area.width - companion.character.width - 50 : 50)),
       y: Math.round(area.y + 100),
     };
-    companion.applyCharacter();
+    // 记录验收摆位的锚点，工作区刷新不会把临时窗口恢复到默认角落。
+    companion.setScale(companion.state.scale);
     companion.windows.get('character').showInactive();
     const bounds = companion.windows.get('character').getBounds();
     companion.cursorPositions.clear();
@@ -137,6 +154,16 @@ try {
   });
   assert.ok(actualCursor.x < 0 || actualCursor.x > actualCursor.width || actualCursor.y < 0 || actualCursor.y > actualCursor.height);
   await until(() => page.evaluate((expected) => window.__cursorMessages.some((point) => point.x === expected.x && point.y === expected.y), actualCursor), '窗口外系统鼠标没有传到角色');
+  await page.evaluate(async () => {
+    // 全局光标入口验收完成后，只用受控光标测试方向，独立排除实际鼠标和待机呼吸的干扰。
+    window.addEventListener('pointermove', (event) => event.stopImmediatePropagation(), true);
+    const { DragonMotion } = await import('dragon://app/src/renderer/dragon-motion.js');
+    DragonMotion.prototype.scheduleBreath = function () {
+      clearTimeout(this.breathTimer);
+      this.breathTimer = 0;
+      this.breathStarted = null;
+    };
+  });
   await appearance({});
   await until(() => page.locator('.eye-layer').count().then((count) => count === 2), '两只眼睛没有创建');
   const originalPosition = await application.evaluate(() => ({ ...globalThis.__dragonGirlTest.character }));
@@ -157,9 +184,11 @@ try {
   await page.screenshot({ path: path.join(artifacts, 'eyes-down.png'), omitBackground: true });
   for (let index = 0; index < 2; index += 1) for (const feature of ['iris', 'rim', 'lash']) {
     assert.ok(right[index][feature].x - left[index][feature].x > 8, `左右视线没有移动 ${feature}：${JSON.stringify({ left, right })}`);
-    assert.ok(down[index][feature].y - up[index][feature].y > 8, `上下视线没有移动 ${feature}：${JSON.stringify({ up, down })}`);
+    const vertical = feature === 'rim' ? 'bottom' : 'y';
+    assert.ok(down[index][feature][vertical] - up[index][feature][vertical] > 8, `上下视线没有移动 ${feature}：${JSON.stringify({ up, down })}`);
   }
-  assert.ok(body.left.x < 0 && body.right.x > 0 && body.left.angle < -0.2 && body.right.angle > 0.2, '身体没有向鼠标轻微倾斜');
+  assert.ok(body.left.x < 0 && body.right.x > 0 && body.left.angle < -0.2 && body.right.angle > 0.2,
+    `身体没有向鼠标轻微倾斜：${JSON.stringify(body)}`);
   assert.ok(body.up.y < 0 && body.down.y > 0, '身体没有随上下视线轻微移动');
   assert.ok(Object.values(body).every((pose) => Math.abs(pose.angle) <= 0.451), '身体倾斜超过轻微幅度');
   assert.deepEqual(await application.evaluate(() => ({ ...globalThis.__dragonGirlTest.character })), originalPosition, '身体跟随改变了原生窗口位置');
@@ -204,7 +233,7 @@ try {
   await appearance({});
   await appearance({ eyeTracking: false });
   await until(() => page.locator('.eye-layer:not([hidden])').count().then((count) => count === 0), '关闭后仍显示眼区');
-  await look(-2000, 150);
+  await look(-2000, 150, false);
   assert.ok((await eyeFeatures()).every((eye) => eye.hidden));
   await assertNeutralBody();
   await appearance({});
@@ -221,12 +250,12 @@ try {
   await fs.mkdir(path.join(temporary, 'assets'), { recursive: true });
   await fs.copyFile(path.join(root, 'assets/characters/codex-dragon-girl.png'), path.join(temporary, 'assets', customName));
   await appearance({}, `dragon://app/user-assets/${customName}`);
-  await until(() => page.evaluate((name) => document.getElementById('portrait').src.endsWith(name), customName), '导入图片未加载');
-  await look(2000, 150);
+  await until(() => page.evaluate((name) => document.getElementById('portrait')?.dataset.asset.endsWith(name), customName), '导入图片未加载');
+  await look(2000, 150, false);
   assert.ok((await eyeFeatures()).every((eye) => eye.hidden), '自定义图片被套用默认眼区');
   await assertNeutralBody();
   await appearance({});
-  await until(() => page.evaluate((asset) => document.getElementById('portrait').src === asset, DEFAULT_CHARACTER_ASSET), '恢复默认图片失败');
+  await until(() => page.evaluate((asset) => document.getElementById('portrait')?.dataset.asset === asset, DEFAULT_CHARACTER_ASSET), '恢复默认图片失败');
   await look(2000, 150);
   assert.ok((await eyeFeatures()).every((eye) => !eye.hidden));
   await application.evaluate(() => globalThis.__dragonGirlTest.hide());
